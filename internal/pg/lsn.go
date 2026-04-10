@@ -3,6 +3,7 @@ package pg
 
 import (
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -37,4 +38,15 @@ func Lag(primary, replica LSN) uint64 {
 		return 0
 	}
 	return uint64(primary - replica)
+}
+
+var redoRe = regexp.MustCompile(`(?m)^Latest checkpoint's REDO location:\s+(\S+)`)
+
+// ParseControlRedo extracts the checkpoint REDO location from pg_controldata output.
+func ParseControlRedo(out string) (LSN, error) {
+	m := redoRe.FindStringSubmatch(out)
+	if m == nil {
+		return 0, fmt.Errorf("REDO location not found in pg_controldata output")
+	}
+	return ParseLSN(m[1])
 }
