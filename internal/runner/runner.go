@@ -3,8 +3,10 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"os/exec"
 	"strings"
 	"time"
 )
@@ -37,4 +39,44 @@ type Runner interface {
 	Docker(ctx context.Context, args ...string) (Result, error)
 	// Exec runs argv inside a running container (`docker exec`).
 	Exec(ctx context.Context, container string, argv ...string) (Result, error)
+}
+
+// Docker is the real driver. It shells out to the docker CLI.
+type DockerRunner struct {
+	Bin string // defaults to "docker"
+}
+
+func (d DockerRunner) bin() string {
+	if d.Bin == "" {
+		return "docker"
+	}
+	return d.Bin
+}
+
+func (d DockerRunner) Docker(ctx context.Context, args ...string) (Result, error) {
+	start := time.Now()
+	cmd := exec.CommandContext(ctx, d.bin(), args...)
+	var so, se bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &so, &se
+	err := cmd.Run()
+	res := Result{Stdout: so.String(), Stderr: se.String(), Duration: time.Since(start)}
+	if err != nil {
+		if ee, ok := err.(*exec.ExitError); ok {
+			res.ExitCode = ee.ExitCode()
+			return res, &ExitError{Cmd: "docker " + firstArgs(args), Result: res}
+		}
+		return res, err
+	}
+	return res, nil
+}
+
+func (d DockerRunner) Exec(ctx context.Context, container string, argv ...string) (Result, error) {
+	return d.Docker(ctx, append([]string{"exec", container}, argv...)...)
+}
+
+func firstArgs(args []string) string {
+	if len(args) > 2 {
+		args = args[:2]
+	}
+	return strings.Join(args, " ")
 }
