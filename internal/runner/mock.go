@@ -2,6 +2,8 @@ package runner
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -36,6 +38,8 @@ func NewMock(latency time.Duration) *MockRunner {
 	}
 }
 
+// ---- test/demo controls ----------------------------------------------------
+
 func (m *MockRunner) AddNode(name string, primary bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -65,6 +69,8 @@ func (m *MockRunner) AdvanceWAL(b uint64) {
 	m.primaryLSN += b
 }
 
+// ---- Runner implementation -------------------------------------------------
+
 func (m *MockRunner) sleep(ctx context.Context) error {
 	m.calls.Add(1)
 	if m.Latency <= 0 {
@@ -92,4 +98,52 @@ func flagVal(args []string, flag string) string {
 		}
 	}
 	return ""
+}
+
+func (m *MockRunner) Docker(ctx context.Context, args ...string) (Result, error) {
+	if err := m.sleep(ctx); err != nil {
+		return Result{}, err
+	}
+	if len(args) == 0 {
+		return fail("docker", 1, "no command")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	switch args[0] {
+	case "network", "volume", "pull":
+		return Result{}, nil
+	case "run":
+		name := flagVal(args, "--name")
+		if name == "" {
+			return fail("docker run", 125, "mock: --name required")
+		}
+		if _, ok := m.nodes[name]; ok {
+			return fail("docker run", 125, "Conflict. The container name is already in use")
+		}
+		role := ""
+		for i := 0; i < len(args)-1; i++ {
+			if args[i] == "--label" && strings.HasPrefix(args[i+1], "pgfleet.role=") {
+				role = strings.TrimPrefix(args[i+1], "pgfleet.role=")
+			}
+		}
+		running := true
+		if strings.HasPrefix(name, "pgfleet-restore-") {
+			role = "primary" // a restored base backup comes up as a standalone server...
+			snap := strings.TrimPrefix(name, "pgfleet-restore-")
+			running = m.backups["/backups/"+snap] // ...unless the backup is missing or corrupt
+		}
+		m.nodes[name] = &mockNode{running: running, primary: role == "primary"}
+		return Result{Stdout: "mock-container-id\n"}, nil
+	case "rm":
+		for _, a := range args[1:] {
+			delete(m.nodes, a)
+		}
+		return Result{}, nil
+	case "stop":
+		if n, ok := m.nodes[args[len(args)-1]]; ok {
+			n.running = false
+		}
+		return Result{}, nil
+	}
+	return fail("docker "+args[0], 1, "mock: unsupported docker subcommand")
 }
