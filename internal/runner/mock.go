@@ -147,3 +147,43 @@ func (m *MockRunner) Docker(ctx context.Context, args ...string) (Result, error)
 	}
 	return fail("docker "+args[0], 1, "mock: unsupported docker subcommand")
 }
+
+func (m *MockRunner) Exec(ctx context.Context, container string, argv ...string) (Result, error) {
+	if err := m.sleep(ctx); err != nil {
+		return Result{}, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cmd := "docker exec " + container + " " + argv[0]
+	n, ok := m.nodes[container]
+	if !ok {
+		return fail(cmd, 1, "Error: No such container: "+container)
+	}
+	if !n.running {
+		return fail(cmd, 126, "Error response from daemon: container is not running")
+	}
+	switch argv[0] {
+	case "pg_isready":
+		return Result{Stdout: "/var/run/postgresql:5432 - accepting connections\n"}, nil
+	case "psql":
+		return m.psql(n, cmd, flagVal(argv, "-c"))
+	case "pg_basebackup":
+		if !n.primary {
+			return fail(cmd, 1, "pg_basebackup: error: must run against the primary in this mock")
+		}
+		m.backups[flagVal(argv, "-D")] = true
+		return Result{}, nil
+	case "pg_verifybackup":
+		path := argv[len(argv)-1]
+		valid, exists := m.backups[path]
+		if !exists {
+			return fail(cmd, 1, "pg_verifybackup: error: could not open backup manifest")
+		}
+		if !valid {
+			return fail(cmd, 1, "pg_verifybackup: error: checksum mismatch for file \"base/1/1259\"")
+		}
+		return Result{Stdout: "backup successfully verified\n"}, nil
+	case "bash":
+	}
+	return Result{}, nil
+}
