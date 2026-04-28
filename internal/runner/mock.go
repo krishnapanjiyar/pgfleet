@@ -166,8 +166,6 @@ func (m *MockRunner) Exec(ctx context.Context, container string, argv ...string)
 	case "pg_isready":
 		return Result{Stdout: "/var/run/postgresql:5432 - accepting connections\n"}, nil
 	case "psql":
-		return m.psql(n, cmd, flagVal(argv, "-c"))
-	case "pg_basebackup":
 		if !n.primary {
 			return fail(cmd, 1, "pg_basebackup: error: must run against the primary in this mock")
 		}
@@ -184,6 +182,15 @@ func (m *MockRunner) Exec(ctx context.Context, container string, argv ...string)
 		}
 		return Result{Stdout: "backup successfully verified\n"}, nil
 	case "bash":
+		script := strings.Join(argv, " ")
+		if strings.Contains(script, "pg_controldata") {
+			return Result{Stdout: fmt.Sprintf("Latest checkpoint's REDO location:    %s\n", lsnString(m.primaryLSN-0x38))}, nil
+		}
+		if strings.Contains(script, "pg_waldump") && n.walCorrupt {
+			return fail(cmd, 1, "pg_waldump: error: error in WAL record at 0/3000060: incorrect resource manager data checksum")
+		}
+		return Result{}, nil
 	}
 	return Result{}, nil
 }
+
