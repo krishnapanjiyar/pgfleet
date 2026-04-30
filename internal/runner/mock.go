@@ -166,6 +166,8 @@ func (m *MockRunner) Exec(ctx context.Context, container string, argv ...string)
 	case "pg_isready":
 		return Result{Stdout: "/var/run/postgresql:5432 - accepting connections\n"}, nil
 	case "psql":
+		return m.psql(n, cmd, flagVal(argv, "-c"))
+	case "pg_basebackup":
 		if !n.primary {
 			return fail(cmd, 1, "pg_basebackup: error: must run against the primary in this mock")
 		}
@@ -194,3 +196,46 @@ func (m *MockRunner) Exec(ctx context.Context, container string, argv ...string)
 	return Result{}, nil
 }
 
+func (m *MockRunner) psql(n *mockNode, cmd, q string) (Result, error) {
+	q = strings.TrimSpace(q)
+	switch {
+	case q == "SELECT 1":
+		return Result{Stdout: "1\n"}, nil
+	case q == "SHOW wal_level":
+		return Result{Stdout: "replica\n"}, nil
+	case q == "SELECT pg_is_in_recovery()":
+		if n.primary {
+			return Result{Stdout: "f\n"}, nil
+		}
+		return Result{Stdout: "t\n"}, nil
+	case q == "SELECT pg_current_wal_flush_lsn()" || q == "SELECT pg_current_wal_lsn()":
+		if !n.primary {
+			return fail(cmd, 1, "ERROR:  recovery is in progress")
+		}
+		return Result{Stdout: lsnString(m.primaryLSN) + "\n"}, nil
+	case q == "SELECT pg_last_wal_receive_lsn()" || q == "SELECT pg_last_wal_replay_lsn()":
+		if n.primary {
+			return Result{Stdout: "\n"}, nil
+		}
+		return Result{Stdout: lsnString(m.primaryLSN-min64(m.primaryLSN, n.lag)) + "\n"}, nil
+	case q == "SELECT count(*) FROM pg_stat_replication":
+		c := 0
+		for _, o := range m.nodes {
+			if !o.primary && o.running && !o.detached {
+				c++
+			}
+		}
+		return Result{Stdout: fmt.Sprintf("%d\n", c)}, nil
+	case strings.HasPrefix(q, "CREATE "), strings.HasPrefix(q, "ALTER "), q == "SELECT pg_reload_conf()":
+		return Result{}, nil
+	}
+	return fail(cmd, 1, "mock: unsupported SQL: "+q)
+}
+
+func lsnString(v uint64) string { return fmt.Sprintf("%X/%X", v>>32, v&0xFFFFFFFF) }
+func min64(a, b uint64) uint64 {
+	if a < b {
+		return a
+	}
+	return b
+}
