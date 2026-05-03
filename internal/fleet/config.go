@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 )
 
 // Node is one PostgreSQL container in the fleet.
@@ -24,7 +25,7 @@ type Config struct {
 	Nodes       []Node `json:"nodes"`
 }
 
-// Load reads a fleet config file.
+// Load reads and validates a fleet config file.
 func Load(path string) (*Config, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -34,7 +35,57 @@ func Load(path string) (*Config, error) {
 	if err := json.Unmarshal(b, &c); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
+	if err := c.Validate(); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
 	return &c, nil
+}
+
+// Validate applies defaults and checks invariants (exactly one primary, unique names/ports).
+func (c *Config) Validate() error {
+	if c.Cluster == "" {
+		c.Cluster = "pgfleet"
+	}
+	if c.Image == "" {
+		c.Image = "postgres:16"
+	}
+	if c.BackupDir == "" {
+		c.BackupDir = "./backups"
+	}
+	if abs, err := filepath.Abs(c.BackupDir); err == nil {
+		c.BackupDir = abs
+	}
+	if c.PasswordEnv == "" {
+		c.PasswordEnv = "PGFLEET_PASSWORD"
+	}
+	if len(c.Nodes) == 0 {
+		return fmt.Errorf("no nodes configured")
+	}
+	names, ports, primaries := map[string]bool{}, map[int]bool{}, 0
+	for _, n := range c.Nodes {
+		switch {
+		case n.Name == "":
+			return fmt.Errorf("node with empty name")
+		case names[n.Name]:
+			return fmt.Errorf("duplicate node name %q", n.Name)
+		case n.Port <= 0 || n.Port > 65535:
+			return fmt.Errorf("node %q: invalid port %d", n.Name, n.Port)
+		case ports[n.Port]:
+			return fmt.Errorf("node %q: port %d already used", n.Name, n.Port)
+		}
+		switch n.Role {
+		case "primary":
+			primaries++
+		case "replica":
+		default:
+			return fmt.Errorf("node %q: role must be primary or replica, got %q", n.Name, n.Role)
+		}
+		names[n.Name], ports[n.Port] = true, true
+	}
+	if primaries != 1 {
+		return fmt.Errorf("exactly one primary required, found %d", primaries)
+	}
+	return nil
 }
 
 func (c *Config) Primary() Node {
