@@ -101,3 +101,59 @@ func (f *Fleet) waitReady(ctx context.Context, node string) error {
 		}
 	}
 }
+
+// ---------------------------------------------------------------- provision
+func (f *Fleet) Provision(ctx context.Context) *Report {
+	start := time.Now()
+	cfg := f.Cfg
+	pw := os.Getenv(cfg.PasswordEnv)
+	var checks []Check
+
+	checks = append(checks, f.check("-", "network", func() (string, error) {
+		_, err := f.R.Docker(ctx, "network", "create", cfg.Network())
+		if err != nil && strings.Contains(err.Error(), "already exists") {
+			return "exists", nil
+		}
+		return cfg.Network(), err
+	}))
+
+	p := cfg.Primary()
+	checks = append(checks, f.check(p.Name, "run", func() (string, error) {
+		_, err := f.R.Docker(ctx, "run", "-d", "--name", p.Name, "--network", cfg.Network(),
+			"--label", "pgfleet.cluster="+cfg.Cluster, "--label", "pgfleet.role=primary",
+			"-p", strconv.Itoa(p.Port)+":5432", "-e", "POSTGRES_PASSWORD="+pw,
+			"-v", "pgfleet-"+p.Name+"-data:/var/lib/postgresql/data", "-v", cfg.BackupDir+":/backups",
+			cfg.Image,
+			"-c", "wal_level=replica", "-c", "archive_mode=on",
+			"-c", "archive_command=mkdir -p /backups/wal && test ! -f /backups/wal/%f && cp %p /backups/wal/%f",
+			"-c", "max_wal_senders=10", "-c", "max_replication_slots=10", "-c", "hot_standby=on",
+			"-c", "listen_addresses=*")
+		return cfg.Image, err
+	}))
+	checks = append(checks, f.check(p.Name, "ready", func() (string, error) { return "", f.waitReady(ctx, p.Name) }))
+	if !allOK(checks) {
+		return f.finish("provision", start, checks)
+	}
+	checks = append(checks, f.check(p.Name, "replication_role", func() (string, error) {
+		if _, err := f.sql(ctx, p.Name, "CREATE ROLE replicator WITH REPLICATION LOGIN PASSWORD '"+strings.ReplaceAll(pw, "'", "''")+"'"); err != nil {
+			return "", err
+		}
+		_, err := f.R.Exec(ctx, p.Name, "bash", "-c",
+			`echo "host replication replicator all scram-sha-256" >> "$PGDATA/pg_hba.conf"`)
+		if err != nil {
+			return "", err
+		}
+		_, err = f.sql(ctx, p.Name, "SELECT pg_reload_conf()")
+		return "", err
+	}))
+	return f.finish("provision", start, checks)
+}
+
+func allOK(cs []Check) bool {
+	for _, c := range cs {
+		if !c.OK {
+			return false
+		}
+	}
+	return true
+}
