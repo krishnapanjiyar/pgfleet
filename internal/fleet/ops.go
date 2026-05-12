@@ -103,6 +103,17 @@ func (f *Fleet) waitReady(ctx context.Context, node string) error {
 }
 
 // ---------------------------------------------------------------- provision
+
+const replicaScript = `set -e
+export PGDATA=/var/lib/postgresql/data
+until pg_isready -h "$PRIMARY" -p 5432 -U postgres; do sleep 1; done
+rm -rf "$PGDATA"/*
+chown -R postgres:postgres /var/lib/postgresql
+gosu postgres env PGPASSWORD="$REPL_PW" pg_basebackup -h "$PRIMARY" -U replicator -D "$PGDATA" -R -X stream -C -S "$SLOT"
+chmod 700 "$PGDATA"
+exec gosu postgres postgres -c hot_standby=on -c listen_addresses='*'`
+
+// Provision starts the primary, then clones each replica from it in parallel.
 func (f *Fleet) Provision(ctx context.Context) *Report {
 	start := time.Now()
 	cfg := f.Cfg
@@ -146,6 +157,26 @@ func (f *Fleet) Provision(ctx context.Context) *Report {
 		_, err = f.sql(ctx, p.Name, "SELECT pg_reload_conf()")
 		return "", err
 	}))
+
+	reps := cfg.Replicas()
+	perNode := pool.Map(ctx, f.Workers, reps, func(ctx context.Context, _ int, n Node) []Check {
+		cs := []Check{f.check(n.Name, "run", func() (string, error) {
+			_, err := f.R.Docker(ctx, "run", "-d", "--name", n.Name, "--network", cfg.Network(),
+				"--label", "pgfleet.cluster="+cfg.Cluster, "--label", "pgfleet.role=replica",
+				"-p", strconv.Itoa(n.Port)+":5432", "-e", "PRIMARY="+p.Name, "-e", "REPL_PW="+pw,
+				"-e", "SLOT="+strings.ReplaceAll(n.Name, "-", "_"),
+				"-v", "pgfleet-"+n.Name+"-data:/var/lib/postgresql/data",
+				"--entrypoint", "bash", cfg.Image, "-c", replicaScript)
+			return "pg_basebackup from " + p.Name, err
+		})}
+		if cs[0].OK {
+			cs = append(cs, f.check(n.Name, "ready", func() (string, error) { return "", f.waitReady(ctx, n.Name) }))
+		}
+		return cs
+	})
+	for _, cs := range perNode {
+		checks = append(checks, cs...)
+	}
 	return f.finish("provision", start, checks)
 }
 
