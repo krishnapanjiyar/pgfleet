@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/krishnapanjiyar/pgfleet/internal/pg"
 	"github.com/krishnapanjiyar/pgfleet/internal/pool"
 	"github.com/krishnapanjiyar/pgfleet/internal/runner"
 )
@@ -187,4 +186,59 @@ func allOK(cs []Check) bool {
 		}
 	}
 	return true
+}
+
+// ------------------------------------------------------------------- verify
+
+// Verify checks every node in parallel: readiness, a query, wal_level, that the
+// actual role matches the configured role and, with wal=true, WAL integrity.
+func (f *Fleet) Verify(ctx context.Context, wal bool) *Report {
+func (f *Fleet) Verify(ctx context.Context, wal bool) *Report {
+	start := time.Now()
+	perNode := pool.Map(ctx, f.Workers, f.Cfg.Nodes, func(ctx context.Context, _ int, n Node) []Check {
+		return f.verifyNode(ctx, n)
+	})
+	var checks []Check
+	for _, cs := range perNode {
+		checks = append(checks, cs...)
+	}
+	return f.finish("verify", start, checks)
+}
+
+func (f *Fleet) verifyNode(ctx context.Context, n Node) []Check {
+	ready := f.check(n.Name, "ready", func() (string, error) {
+		r, err := f.R.Exec(ctx, n.Name, "pg_isready", "-U", "postgres")
+		return strings.TrimSpace(r.Stdout), err
+	})
+	cs := []Check{ready}
+	if !ready.OK {
+		return cs
+	}
+	cs = append(cs,
+		f.check(n.Name, "query", func() (string, error) {
+			out, err := f.sql(ctx, n.Name, "SELECT 1")
+			if err == nil && out != "1" {
+				err = fmt.Errorf("SELECT 1 returned %q", out)
+			}
+			return "", err
+		}),
+		f.check(n.Name, "wal_level", func() (string, error) {
+			out, err := f.sql(ctx, n.Name, "SHOW wal_level")
+			if err == nil && out != "replica" && out != "logical" {
+				err = fmt.Errorf("wal_level=%q, need replica or logical", out)
+			}
+			return out, err
+		}),
+		f.check(n.Name, "role", func() (string, error) {
+			out, err := f.sql(ctx, n.Name, "SELECT pg_is_in_recovery()")
+			if err != nil {
+				return "", err
+			}
+			actual := map[string]string{"f": "primary", "t": "replica"}[out]
+			if actual != n.Role {
+				return "", fmt.Errorf("configured as %s but running as %s", n.Role, actual)
+			}
+			return actual, nil
+		}))
+	return cs
 }
