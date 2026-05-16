@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/krishnapanjiyar/pgfleet/internal/pg"
 	"github.com/krishnapanjiyar/pgfleet/internal/pool"
 	"github.com/krishnapanjiyar/pgfleet/internal/runner"
 )
@@ -193,10 +194,9 @@ func allOK(cs []Check) bool {
 // Verify checks every node in parallel: readiness, a query, wal_level, that the
 // actual role matches the configured role and, with wal=true, WAL integrity.
 func (f *Fleet) Verify(ctx context.Context, wal bool) *Report {
-func (f *Fleet) Verify(ctx context.Context, wal bool) *Report {
 	start := time.Now()
 	perNode := pool.Map(ctx, f.Workers, f.Cfg.Nodes, func(ctx context.Context, _ int, n Node) []Check {
-		return f.verifyNode(ctx, n)
+		return f.verifyNode(ctx, n, wal)
 	})
 	var checks []Check
 	for _, cs := range perNode {
@@ -205,7 +205,7 @@ func (f *Fleet) Verify(ctx context.Context, wal bool) *Report {
 	return f.finish("verify", start, checks)
 }
 
-func (f *Fleet) verifyNode(ctx context.Context, n Node) []Check {
+func (f *Fleet) verifyNode(ctx context.Context, n Node, wal bool) []Check {
 	ready := f.check(n.Name, "ready", func() (string, error) {
 		r, err := f.R.Exec(ctx, n.Name, "pg_isready", "-U", "postgres")
 		return strings.TrimSpace(r.Stdout), err
@@ -240,5 +240,40 @@ func (f *Fleet) verifyNode(ctx context.Context, n Node) []Check {
 			}
 			return actual, nil
 		}))
+	// WAL positions are only meaningful when the node runs in its configured role.
+	if wal && cs[len(cs)-1].OK {
+		cs = append(cs, f.check(n.Name, "wal_integrity", func() (string, error) { return f.walIntegrity(ctx, n) }))
+	}
 	return cs
+}
+
+// walIntegrity decodes every WAL record between the last checkpoint's REDO
+// location and the current flush/receive position with pg_waldump.
+func (f *Fleet) walIntegrity(ctx context.Context, n Node) (string, error) {
+	cd, err := f.R.Exec(ctx, n.Name, "bash", "-c", `pg_controldata "$PGDATA"`)
+	if err != nil {
+		return "", err
+	}
+	from, err := pg.ParseControlRedo(cd.Stdout)
+	if err != nil {
+		return "", err
+	}
+	q := "SELECT pg_current_wal_flush_lsn()"
+	if n.Role == "replica" {
+		q = "SELECT pg_last_wal_receive_lsn()"
+	}
+	endStr, err := f.sql(ctx, n.Name, q)
+	if err != nil {
+		return "", err
+	}
+	to, err := pg.ParseLSN(endStr)
+	if err != nil {
+		return "", err
+	}
+	if to <= from {
+		return "no WAL since checkpoint", nil
+	}
+	_, err = f.R.Exec(ctx, n.Name, "bash", "-c",
+		fmt.Sprintf(`pg_waldump -p "$PGDATA/pg_wal" -s %s -e %s > /dev/null`, from, to))
+	return fmt.Sprintf("%s..%s decoded", from, to), err
 }
