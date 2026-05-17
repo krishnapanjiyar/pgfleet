@@ -277,3 +277,30 @@ func (f *Fleet) walIntegrity(ctx context.Context, n Node) (string, error) {
 		fmt.Sprintf(`pg_waldump -p "$PGDATA/pg_wal" -s %s -e %s > /dev/null`, from, to))
 	return fmt.Sprintf("%s..%s decoded", from, to), err
 }
+
+// ------------------------------------------------------------------- backup
+
+// Backup takes a physical base backup (with streamed WAL) on the primary and
+// verifies its manifest with pg_verifybackup.
+func (f *Fleet) Backup(ctx context.Context) *Report {
+	start := time.Now()
+	p := f.Cfg.Primary()
+	snap := "snap-" + f.Now().UTC().Format("20060102T150405Z")
+	path := "/backups/" + snap
+	checks := []Check{f.check(p.Name, "basebackup", func() (string, error) {
+		_, err := f.R.Exec(ctx, p.Name, "pg_basebackup", "-U", "postgres", "-D", path,
+			"-F", "p", "-X", "stream", "-c", "fast", "--manifest-checksums=SHA256")
+		return path, err
+	})}
+	if checks[0].OK {
+		checks = append(checks, f.check(p.Name, "verifybackup", func() (string, error) {
+			_, err := f.R.Exec(ctx, p.Name, "pg_verifybackup", path)
+			return "", err
+		}))
+	}
+	rep := f.finish("backup", start, checks)
+	if rep.OK {
+		rep.Snapshot = snap
+	}
+	return rep
+}
