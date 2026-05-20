@@ -304,3 +304,53 @@ func (f *Fleet) Backup(ctx context.Context) *Report {
 	}
 	return rep
 }
+
+// ------------------------------------------------------------------ restore
+
+const restoreScript = `set -e
+cp -a "/backups/$SNAP" /tmp/restore
+chown -R postgres:postgres /tmp/restore
+chmod 700 /tmp/restore
+exec gosu postgres postgres -D /tmp/restore -c listen_addresses='*'`
+
+// Restore validates a snapshot by booting a throw-away server from it and
+// running sanity queries. The scratch container is always removed unless keep.
+func (f *Fleet) Restore(ctx context.Context, snapshot string, keep bool) *Report {
+	start := time.Now()
+	if snapshot == "" || strings.ContainsAny(snapshot, "/ \t") {
+		return f.finish("restore", start, []Check{{Node: "-", Name: "snapshot", Detail: "invalid snapshot name"}})
+	}
+	name := "pgfleet-restore-" + snapshot
+	cfg := f.Cfg
+	var checks []Check
+	checks = append(checks, f.check(name, "run", func() (string, error) {
+		_, err := f.R.Docker(ctx, "run", "-d", "--name", name, "--label", "pgfleet.cluster="+cfg.Cluster,
+			"-e", "SNAP="+snapshot, "-v", cfg.BackupDir+":/backups:ro",
+			"--entrypoint", "bash", cfg.Image, "-c", restoreScript)
+		return "booting " + snapshot, err
+	}))
+	if checks[0].OK {
+		if !keep {
+			defer func() { _, _ = f.R.Docker(context.Background(), "rm", "-f", name) }()
+		}
+		checks = append(checks, f.check(name, "ready", func() (string, error) { return "", f.waitReady(ctx, name) }))
+		if checks[1].OK {
+			checks = append(checks,
+				f.check(name, "query", func() (string, error) {
+					out, err := f.sql(ctx, name, "SELECT 1")
+					if err == nil && out != "1" {
+						err = fmt.Errorf("SELECT 1 returned %q", out)
+					}
+					return "", err
+				}),
+				f.check(name, "recovery_finished", func() (string, error) {
+					out, err := f.sql(ctx, name, "SELECT pg_is_in_recovery()")
+					if err == nil && out != "f" {
+						err = fmt.Errorf("server still in recovery")
+					}
+					return "", err
+				}))
+		}
+	}
+	return f.finish("restore", start, checks)
+}
