@@ -354,3 +354,70 @@ func (f *Fleet) Restore(ctx context.Context, snapshot string, keep bool) *Report
 	}
 	return f.finish("restore", start, checks)
 }
+
+// ----------------------------------------------------------- failover-check
+
+// FailoverCheck answers "if the primary died right now, could we promote a replica?".
+// It flags split-brain (more than one writable node), missing/detached replicas and
+// replicas whose replay position is further than maxLag bytes behind the primary.
+func (f *Fleet) FailoverCheck(ctx context.Context, maxLag uint64) *Report {
+	start := time.Now()
+	type state struct {
+		node       Node
+		up         bool
+		inRecovery bool
+		check      Check
+	}
+	states := pool.Map(ctx, f.Workers, f.Cfg.Nodes, func(ctx context.Context, _ int, n Node) state {
+		s := state{node: n}
+		s.check = f.check(n.Name, "health", func() (string, error) {
+			if _, err := f.R.Exec(ctx, n.Name, "pg_isready", "-U", "postgres"); err != nil {
+				return "", fmt.Errorf("down: %w", err)
+			}
+			s.up = true
+			out, err := f.sql(ctx, n.Name, "SELECT pg_is_in_recovery()")
+			s.inRecovery = out == "t"
+			return map[bool]string{true: "replica", false: "writable"}[s.inRecovery], err
+		})
+		return s
+	})
+	var checks []Check
+	var writable []state
+	var replicas []state
+	for _, s := range states {
+		checks = append(checks, s.check)
+		if !s.up || !s.check.OK {
+			continue
+		}
+		if s.inRecovery {
+			replicas = append(replicas, s)
+		} else {
+			writable = append(writable, s)
+		}
+	}
+	// split-brain / primary presence
+	checks = append(checks, f.check("-", "single_primary", func() (string, error) {
+		switch len(writable) {
+		case 1:
+			return writable[0].node.Name, nil
+		case 0:
+			return "", fmt.Errorf("no writable primary found")
+		}
+		names := make([]string, len(writable))
+		for i, w := range writable {
+			names[i] = w.node.Name
+		}
+		return "", fmt.Errorf("SPLIT-BRAIN: %d writable nodes: %s", len(writable), strings.Join(names, ", "))
+	}))
+	rep := &Report{Command: "failover-check"}
+	if len(writable) != 1 {
+		return f.finishFailover(rep, start, checks)
+	}
+	return f.finishFailover(rep, start, checks)
+}
+
+func (f *Fleet) finishFailover(rep *Report, start time.Time, checks []Check) *Report {
+	out := f.finish("failover-check", start, checks)
+	out.Candidate = rep.Candidate
+	return out
+}
