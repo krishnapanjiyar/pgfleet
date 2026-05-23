@@ -413,6 +413,30 @@ func (f *Fleet) FailoverCheck(ctx context.Context, maxLag uint64) *Report {
 	if len(writable) != 1 {
 		return f.finishFailover(rep, start, checks)
 	}
+	primary := writable[0].node
+	var primaryLSN pg.LSN
+	checks = append(checks, f.check(primary.Name, "primary_lsn", func() (string, error) {
+		out, err := f.sql(ctx, primary.Name, "SELECT pg_current_wal_lsn()")
+		if err != nil {
+			return "", err
+		}
+		primaryLSN, err = pg.ParseLSN(out)
+		return out, err
+	}))
+	checks = append(checks, f.check(primary.Name, "streaming_replicas", func() (string, error) {
+		out, err := f.sql(ctx, primary.Name, "SELECT count(*) FROM pg_stat_replication")
+		if err != nil {
+			return "", err
+		}
+		got, _ := strconv.Atoi(out)
+		if want := len(f.Cfg.Replicas()); got < want {
+			return "", fmt.Errorf("%d of %d replicas streaming", got, want)
+		}
+		return out + " streaming", nil
+	}))
+	if primaryLSN == 0 {
+		return f.finishFailover(rep, start, checks)
+	}
 	return f.finishFailover(rep, start, checks)
 }
 
