@@ -437,6 +437,43 @@ func (f *Fleet) FailoverCheck(ctx context.Context, maxLag uint64) *Report {
 	if primaryLSN == 0 {
 		return f.finishFailover(rep, start, checks)
 	}
+	type lagRes struct {
+		check Check
+		lag   uint64
+	}
+	lags := pool.Map(ctx, f.Workers, replicas, func(ctx context.Context, _ int, s state) lagRes {
+		var lr lagRes
+		lr.check = f.check(s.node.Name, "replay_lag", func() (string, error) {
+			out, err := f.sql(ctx, s.node.Name, "SELECT pg_last_wal_replay_lsn()")
+			if err != nil {
+				return "", err
+			}
+			l, err := pg.ParseLSN(out)
+			if err != nil {
+				return "", err
+			}
+			lr.lag = pg.Lag(primaryLSN, l)
+			if lr.lag > maxLag {
+				return "", fmt.Errorf("%d bytes behind (max %d)", lr.lag, maxLag)
+			}
+			return fmt.Sprintf("%d bytes behind", lr.lag), nil
+		})
+		return lr
+	})
+	best, bestLag := "", ^uint64(0)
+	for i, lr := range lags {
+		checks = append(checks, lr.check)
+		if lr.check.OK && lr.lag < bestLag {
+			best, bestLag = replicas[i].node.Name, lr.lag
+		}
+	}
+	checks = append(checks, f.check("-", "promotion_candidate", func() (string, error) {
+		if best == "" {
+			return "", fmt.Errorf("no healthy replica within %d bytes of the primary", maxLag)
+		}
+		return best, nil
+	}))
+	rep.Candidate = best
 	return f.finishFailover(rep, start, checks)
 }
 
