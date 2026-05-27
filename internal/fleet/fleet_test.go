@@ -59,3 +59,42 @@ func TestConfigValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestProvisionThenVerify(t *testing.T) {
+	cfg := SyntheticConfig(4)
+	m := runner.NewMock(0) // empty: provision must create the containers
+	f := New(cfg, m, 4, quiet())
+	f.PollInterval = time.Millisecond
+	if r := f.Provision(context.Background()); !r.OK {
+		t.Fatalf("provision failed: %v", failed(r))
+	}
+	if r := f.Verify(context.Background(), true); !r.OK {
+		t.Fatalf("verify failed: %v", failed(r))
+	}
+	// idempotency guard: a second provision must fail loudly, not silently re-create.
+	if r := f.Provision(context.Background()); r.OK {
+		t.Fatal("second provision should report the name conflict")
+	}
+}
+
+func TestVerifyDetectsProblems(t *testing.T) {
+	f, m := newFleet(t, 4, 0)
+	m.Crash("pg-02")
+	m.Promote("pg-03") // replica configured as replica, but writable
+	m.CorruptWAL("pg-01")
+	r := f.Verify(context.Background(), true)
+	got := strings.Join(failed(r), ",")
+	want := "pg-01/wal_integrity,pg-02/ready,pg-03/role"
+	if got != want {
+		t.Fatalf("failed checks = %s, want %s", got, want)
+	}
+	if r.OK {
+		t.Fatal("report must be not-OK")
+	}
+	// ready failure short-circuits dependent checks on that node
+	for _, c := range r.Checks {
+		if c.Node == "pg-02" && c.Name != "ready" {
+			t.Fatalf("unexpected check %s on down node", c.Name)
+		}
+	}
+}
