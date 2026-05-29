@@ -98,3 +98,45 @@ func TestVerifyDetectsProblems(t *testing.T) {
 		}
 	}
 }
+
+func TestBackupRestoreRoundTrip(t *testing.T) {
+	f, m := newFleet(t, 3, 0)
+	b := f.Backup(context.Background())
+	if !b.OK || b.Snapshot != "snap-20260102T030405Z" {
+		t.Fatalf("backup: ok=%v snap=%q failed=%v", b.OK, b.Snapshot, failed(b))
+	}
+	r := f.Restore(context.Background(), b.Snapshot, false)
+	if !r.OK {
+		t.Fatalf("restore failed: %v", failed(r))
+	}
+	// scratch container must have been cleaned up
+	if _, err := m.Exec(context.Background(), "pgfleet-restore-"+b.Snapshot, "pg_isready"); err == nil {
+		t.Fatal("restore container was not removed")
+	}
+}
+
+func TestRestoreRejectsCorruptAndUnknownSnapshots(t *testing.T) {
+	f, m := newFleet(t, 3, 0)
+	f.ReadyTimeout = 20 * time.Millisecond
+	b := f.Backup(context.Background())
+	m.CorruptBackup("/backups/" + b.Snapshot)
+	r := f.Restore(context.Background(), b.Snapshot, false)
+	if r.OK || strings.Join(failed(r), ",") != "pgfleet-restore-"+b.Snapshot+"/ready" {
+		t.Fatalf("corrupt snapshot must fail at ready, failed=%v", failed(r))
+	}
+	if r := f.Restore(context.Background(), "snap-does-not-exist", false); r.OK {
+		t.Fatal("unknown snapshot must fail")
+	}
+	if r := f.Restore(context.Background(), "../etc", false); r.OK {
+		t.Fatal("path-traversal snapshot name must be rejected")
+	}
+}
+
+func TestBackupFailsWhenPrimaryDown(t *testing.T) {
+	f, m := newFleet(t, 3, 0)
+	m.Crash("pg-00")
+	r := f.Backup(context.Background())
+	if r.OK || r.Snapshot != "" {
+		t.Fatal("backup against a dead primary must fail without a snapshot")
+	}
+}
