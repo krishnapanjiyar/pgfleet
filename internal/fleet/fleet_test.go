@@ -140,3 +140,55 @@ func TestBackupFailsWhenPrimaryDown(t *testing.T) {
 		t.Fatal("backup against a dead primary must fail without a snapshot")
 	}
 }
+
+func TestFailoverCheckHealthy(t *testing.T) {
+	f, m := newFleet(t, 4, 0)
+	m.SetLag("pg-01", 4096)
+	m.SetLag("pg-02", 100)
+	m.SetLag("pg-03", 9000)
+	r := f.FailoverCheck(context.Background(), 1<<20)
+	if !r.OK || r.Candidate != "pg-02" {
+		t.Fatalf("ok=%v candidate=%q failed=%v", r.OK, r.Candidate, failed(r))
+	}
+}
+
+func TestFailoverCheckLagAndDetached(t *testing.T) {
+	f, m := newFleet(t, 4, 0)
+	m.SetLag("pg-01", 5<<20)
+	m.Detach("pg-03")
+	r := f.FailoverCheck(context.Background(), 1<<20)
+	got := strings.Join(failed(r), ",")
+	if got != "pg-00/streaming_replicas,pg-01/replay_lag" {
+		t.Fatalf("failed = %s", got)
+	}
+	if r.Candidate != "pg-02" {
+		t.Fatalf("candidate = %q, want pg-02", r.Candidate)
+	}
+}
+
+func TestFailoverCheckSplitBrain(t *testing.T) {
+	f, m := newFleet(t, 3, 0)
+	m.Promote("pg-02")
+	r := f.FailoverCheck(context.Background(), 1<<20)
+	if r.OK {
+		t.Fatal("split-brain must fail")
+	}
+	for _, c := range r.Checks {
+		if c.Name == "single_primary" {
+			if !strings.Contains(c.Detail, "SPLIT-BRAIN") {
+				t.Fatalf("detail = %q", c.Detail)
+			}
+			return
+		}
+	}
+	t.Fatal("no single_primary check emitted")
+}
+
+func TestFailoverCheckNoPrimary(t *testing.T) {
+	f, m := newFleet(t, 3, 0)
+	m.Crash("pg-00")
+	r := f.FailoverCheck(context.Background(), 1<<20)
+	if r.OK || r.Candidate != "" {
+		t.Fatal("no primary: must fail with no candidate")
+	}
+}
