@@ -192,3 +192,31 @@ func TestFailoverCheckNoPrimary(t *testing.T) {
 		t.Fatal("no primary: must fail with no candidate")
 	}
 }
+
+// Mock-cluster integration test behind the "sub-50ms command latency" claim:
+// 16 nodes, 1ms simulated cost per docker exec, 8 workers.
+func TestCommandLatencyUnder50msOnMockCluster(t *testing.T) {
+	f, _ := newFleet(t, 16, time.Millisecond)
+	ctx := context.Background()
+	cmds := map[string]func() *Report{
+		"verify":         func() *Report { return f.Verify(ctx, false) },
+		"failover-check": func() *Report { return f.FailoverCheck(ctx, 1<<20) },
+		"backup":         func() *Report { return f.Backup(ctx) },
+	}
+	for name, run := range cmds {
+		var worst float64
+		for i := 0; i < 5; i++ {
+			r := run()
+			if !r.OK {
+				t.Fatalf("%s failed: %v", name, failed(r))
+			}
+			if r.ElapsedMS > worst {
+				worst = r.ElapsedMS
+			}
+		}
+		t.Logf("%-15s worst of 5 runs: %.1f ms", name, worst)
+		if worst >= 50 {
+			t.Errorf("%s took %.1f ms, want < 50 ms", name, worst)
+		}
+	}
+}
