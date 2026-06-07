@@ -3,8 +3,16 @@
 package main
 
 import (
+	"context"
+	"flag"
 	"fmt"
+	"log/slog"
 	"os"
+	"os/signal"
+	"time"
+
+	"github.com/krishnapanjiyar/pgfleet/internal/fleet"
+	"github.com/krishnapanjiyar/pgfleet/internal/runner"
 )
 
 var version = "0.1.0"
@@ -40,5 +48,59 @@ func main() {
 		fmt.Print(usage)
 		return
 	}
-	os.Exit(2)
+	os.Exit(run(cmd, args))
+}
+
+func run(cmd string, args []string) int {
+	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
+	configPath := fs.String("config", "fleet.json", "fleet config file")
+	driver := fs.String("driver", "docker", "docker (real) or mock (in-memory cluster)")
+	workers := fs.Int("workers", 8, "parallel workers")
+	asJSON := fs.Bool("json", false, "print the report as JSON on stdout")
+	logLevel := fs.String("log-level", "info", "debug|info|warn|error (JSON logs go to stderr)")
+	timeout := fs.Duration("timeout", 2*time.Minute, "overall command timeout")
+	wal := fs.Bool("wal", false, "verify: also decode WAL since the last checkpoint with pg_waldump")
+	snapshot := fs.String("snapshot", "", "restore: snapshot name printed by backup")
+	keep := fs.Bool("keep", false, "restore: keep the scratch container")
+	maxLag := fs.Uint64("max-lag-bytes", 16<<20, "failover-check: max acceptable replay lag")
+	nodes := fs.Int("nodes", 32, "bench: cluster size")
+	iters := fs.Int("iterations", 20, "bench: iterations per command")
+	mockLat := fs.Duration("mock-latency", time.Millisecond, "mock driver: simulated cost per command")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	var lvl slog.Level
+	if err := lvl.UnmarshalText([]byte(*logLevel)); err != nil {
+		fmt.Fprintln(os.Stderr, "bad -log-level:", err)
+		return 2
+	}
+	log := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: lvl}))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, *timeout)
+	defer cancel()
+
+
+	cfg, err := fleet.Load(*configPath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "config:", err)
+		return 2
+	}
+	var r runner.Runner
+	switch *driver {
+	case "docker":
+		r = runner.DockerRunner{}
+	case "mock":
+		r = fleet.NewMockFromConfig(cfg, *mockLat)
+	default:
+		fmt.Fprintln(os.Stderr, "unknown -driver", *driver)
+		return 2
+	}
+	f := fleet.New(cfg, r, *workers, log)
+
+
+	_ = f
+	fmt.Fprintf(os.Stderr, "command %q not wired yet\n", cmd)
+	return 2
 }
