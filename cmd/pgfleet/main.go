@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -99,8 +100,25 @@ func run(cmd string, args []string) int {
 	}
 	f := fleet.New(cfg, r, *workers, log)
 
+	var rep *fleet.Report
+	switch cmd {
+	case "provision":
+		rep = f.Provision(ctx)
+	case "verify":
+		rep = f.Verify(ctx, *wal)
+	case "backup":
 
-	_ = f
-	fmt.Fprintf(os.Stderr, "command %q not wired yet\n", cmd)
-	return 2
+	default:
+		fmt.Fprintf(os.Stderr, "unknown command %q\n\n%s", cmd, usage)
+		return 2
+	}
+	if *asJSON || true {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(rep)
+	}
+	if !rep.OK {
+		return 1
+	}
+	return 0
 }
