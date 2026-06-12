@@ -107,16 +107,25 @@ func run(cmd string, args []string) int {
 	case "verify":
 		rep = f.Verify(ctx, *wal)
 	case "backup":
-
+		rep = f.Backup(ctx)
+	case "restore":
+		if *snapshot == "" {
+			fmt.Fprintln(os.Stderr, "restore: -snapshot is required")
+			return 2
+		}
+		rep = f.Restore(ctx, *snapshot, *keep)
+	case "failover-check":
+		rep = f.FailoverCheck(ctx, *maxLag)
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command %q\n\n%s", cmd, usage)
 		return 2
 	}
-	if *asJSON || true {
+	if *asJSON {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(rep)
-	}
+	} else {
+
 	if !rep.OK {
 		return 1
 	}
