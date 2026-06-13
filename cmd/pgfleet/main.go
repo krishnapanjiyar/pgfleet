@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"text/tabwriter"
 	"time"
 
 	"github.com/krishnapanjiyar/pgfleet/internal/fleet"
@@ -125,9 +126,35 @@ func run(cmd string, args []string) int {
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(rep)
 	} else {
-
+		printTable(rep)
+	}
 	if !rep.OK {
 		return 1
 	}
 	return 0
+}
+
+func printTable(r *fleet.Report) {
+	tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "NODE\tCHECK\tSTATUS\tLATENCY\tDETAIL")
+	for _, c := range r.Checks {
+		st := "ok"
+		if !c.OK {
+			st = "FAIL"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%.1fms\t%s\n", c.Node, c.Name, st, c.LatencyMS, c.Detail)
+	}
+	tw.Flush()
+	verdict := "PASS"
+	if !r.OK {
+		verdict = "FAIL"
+	}
+	fmt.Printf("\n%s %s in %.1fms", verdict, r.Command, r.ElapsedMS)
+	if r.Snapshot != "" {
+		fmt.Printf("  snapshot=%s", r.Snapshot)
+	}
+	if r.Candidate != "" {
+		fmt.Printf("  promote-candidate=%s", r.Candidate)
+	}
+	fmt.Println()
 }
