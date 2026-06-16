@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"sort"
 	"text/tabwriter"
 	"time"
 
@@ -83,6 +84,9 @@ func run(cmd string, args []string) int {
 	ctx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
 
+	if cmd == "bench" {
+		return bench(ctx, *nodes, *iters, *workers, *mockLat)
+	}
 
 	cfg, err := fleet.Load(*configPath)
 	if err != nil {
@@ -157,4 +161,45 @@ func printTable(r *fleet.Report) {
 		fmt.Printf("  promote-candidate=%s", r.Candidate)
 	}
 	fmt.Println()
+}
+
+func bench(ctx context.Context, n, iters, workers int, lat time.Duration) int {
+	cfg := fleet.SyntheticConfig(n)
+	m := fleet.NewMockFromConfig(cfg, lat)
+	f := fleet.New(cfg, m, workers, slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})))
+	f.Now = time.Now
+	runs := map[string]func() *fleet.Report{
+		"verify":         func() *fleet.Report { return f.Verify(ctx, false) },
+		"verify --wal":   func() *fleet.Report { return f.Verify(ctx, true) },
+		"backup":         func() *fleet.Report { return f.Backup(ctx) },
+		"failover-check": func() *fleet.Report { return f.FailoverCheck(ctx, 1<<20) },
+	}
+	names := make([]string, 0, len(runs))
+	for k := range runs {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	fmt.Printf("mock cluster: %d nodes, %d workers, %s simulated latency per command, %d iterations\n\n", n, workers, lat, iters)
+	tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "COMMAND\tp50\tp95\tmax\tOK")
+	status := 0
+	for _, name := range names {
+		ms := make([]float64, 0, iters)
+		ok := true
+		for i := 0; i < iters; i++ {
+			if name == "backup" {
+				f.Now = func() time.Time { return time.Now().Add(time.Duration(i) * time.Second) }
+			}
+			r := runs[name]()
+			ok = ok && r.OK
+			ms = append(ms, r.ElapsedMS)
+		}
+		sort.Float64s(ms)
+		fmt.Fprintf(tw, "%s\t%.1fms\t%.1fms\t%.1fms\t%v\n", name, ms[len(ms)/2], ms[len(ms)*95/100], ms[len(ms)-1], ok)
+		if !ok {
+			status = 1
+		}
+	}
+	tw.Flush()
+	return status
 }
