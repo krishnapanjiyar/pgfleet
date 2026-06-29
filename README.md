@@ -64,6 +64,37 @@ commands `pgfleet` issues — useful for demos and CI without Docker:
 pgfleet verify -config examples/fleet.json -driver mock -wal
 ```
 
+## Architecture
+
+```
+cmd/pgfleet            flag parsing, table/JSON output, exit codes
+internal/fleet         config validation + operations (provision, verify, backup, restore, failover-check)
+internal/pool          generic ordered worker pool: Map[T,R](ctx, workers, items, fn)
+internal/runner        Runner interface:  Docker(args...)  /  Exec(container, argv...)
+    ├── DockerRunner   shells out to the docker CLI
+    └── MockRunner     in-memory cluster with fault injection (crash, lag, split-brain, corrupt WAL/backup)
+internal/pg            LSN parsing/formatting/lag, pg_controldata parsing
+tools/                 Python helpers: summarize_logs.py (latency stats from JSON logs), gen_fleet.py
+```
+
+**Worker pool design.** `pool.Map` starts `min(workers, len(items))` goroutines that pull indices from an
+unbuffered channel and write into a pre-sized result slice, so results come back in input order without
+locks, concurrency is hard-bounded, and `Map` only returns after every worker has exited (no leaks).
+`verify` and `failover-check` fan out one task per node; `provision` fans out replica cloning. Within a
+node, checks run sequentially and short-circuit (no point running `SELECT 1` on a node that isn't ready).
+
+**Structured logging.** Every check emits one `slog` JSON line (`node`, `check`, `ok`, `latency_ms`,
+`detail`) and every command ends with a `command_done` line:
+
+```json
+{"time":"...","level":"INFO","msg":"check","node":"pg-replica-1","check":"replay_lag","ok":true,"latency_ms":1.13,"detail":"4096 bytes behind"}
+```
+
+`python3 tools/summarize_logs.py run.log` turns a log into per-check p50/p95/max.
+
+**Shell integration.** Plain exit codes and `-json` make it composable:
+`pgfleet failover-check -json | jq -r .candidate`, or `pgfleet verify || page-someone`.
+
 ## License
 
 MIT
