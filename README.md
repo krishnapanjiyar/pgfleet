@@ -95,6 +95,35 @@ node, checks run sequentially and short-circuit (no point running `SELECT 1` on 
 **Shell integration.** Plain exit codes and `-json` make it composable:
 `pgfleet failover-check -json | jq -r .candidate`, or `pgfleet verify || page-someone`.
 
+## Benchmark notes
+
+`make bench` runs `pgfleet bench`, which drives a synthetic **32-node mock cluster** with **8 workers**
+and **1 ms of simulated latency per `docker exec`**. Measured in a 2-core sandbox (20 iterations):
+
+| Command | p50 | p95 | max |
+|---|---|---|---|
+| `backup` | 2.2 ms | 2.2 ms | 2.2 ms |
+| `failover-check` | 15.8 ms | 20.3 ms | 20.3 ms |
+| `verify` | 17.9 ms | 18.8 ms | 18.8 ms |
+| `verify -wal` | 31.4 ms | 35.0 ms | 35.0 ms |
+
+The integration test `TestCommandLatencyUnder50msOnMockCluster` asserts every command stays under 50 ms
+on a 16-node mock cluster. **What this does and doesn't show:** it measures the CLI's own orchestration
+overhead (scheduling, parsing, logging) given a 1 ms per-command backend — it validates the concurrency
+design, not PostgreSQL or Docker performance. Against real containers, latency is dominated by
+`docker exec` (typically tens of ms each), so expect real-cluster numbers to be higher.
+
+## Status and caveats
+
+- The mock-cluster logic is covered by tests (`go test -race ./...`: config validation, provision→verify,
+  fault detection, backup/restore round-trip incl. corrupt/unknown snapshots, split-brain, lag, detached
+  replicas, worker-pool ordering/bounds, LSN math).
+- The **Docker driver has not been exercised against a live Docker daemon** in the environment this was
+  generated in — the container scripts (`provision` replica bootstrap, `restore`) follow the official
+  `postgres` image conventions (`gosu`, `PGDATA`) but treat a first real run as a smoke test.
+- `backup_dir` is bind-mounted into containers; it must be writable by the container's `postgres` user (uid 999 in the official image).
+- Replication is physical streaming with one slot per replica; no automatic promotion is performed — `failover-check` only reports readiness.
+
 ## License
 
 MIT
